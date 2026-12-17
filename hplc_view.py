@@ -152,6 +152,8 @@ class HPLCWindow(gv.MainWindow):
             if a.text().replace("&", "") == "Library":
                 a.setVisible(False)
         self._build_hplc_ui()
+        if hasattr(self, "act_3d"):
+            self.act_3d.setVisible(False)        # the GCxGC 3D view; the PDA one is under the map
 
     # ------------------------------------------------------------------ UI
     def _build_hplc_ui(self):
@@ -203,7 +205,8 @@ class HPLCWindow(gv.MainWindow):
         self.pda_panel.sigRect.connect(self._map_rect)
         self.pda_panel.sigHover.connect(self._map_hover)
         self.pda3d = PDAView3D(self.pda_panel, self.settings)
-        self.pda3d.btn_pop.setVisible(False)
+        self.pda3d.sigPop.connect(self.toggle_3d_popout)
+        self.win_pda3d = None
         self.map_split = QtWidgets.QTabWidget()          # 2D map | 3D view, tabs underneath
         self.map_split.setTabPosition(QtWidgets.QTabWidget.South)
         self.map_split.setDocumentMode(True)
@@ -715,6 +718,62 @@ class HPLCWindow(gv.MainWindow):
         if on:
             self.pda3d.schedule()
 
+    def toggle_3d_popout(self):
+        """Pop the PDA 3D view out into its own window, or dock it back under the map."""
+        if not hasattr(self, "pda3d"):
+            return
+        if self.win_pda3d is None:
+            self.pda3d.drop_view()
+            k = self.map_split.indexOf(self.pda3d)
+            if k >= 0:
+                self.map_split.removeTab(k)
+            ph = QtWidgets.QWidget()
+            pl = QtWidgets.QVBoxLayout(ph)
+            lab = QtWidgets.QLabel("The 3D view is in its own window.")
+            lab.setAlignment(QtCore.Qt.AlignCenter)
+            btn = QtWidgets.QPushButton("Dock it back here")
+            btn.clicked.connect(self.toggle_3d_popout)
+            pl.addStretch(1)
+            pl.addWidget(lab)
+            pl.addWidget(btn, 0, QtCore.Qt.AlignCenter)
+            pl.addStretch(1)
+            self.map_split.insertTab(1, ph, "3D view")
+            self.win_pda3d = view3d.Pop3DWindow(f"3D view - {self.run.name if self.run else ''}")
+            self.win_pda3d.lay.addWidget(self.pda3d)
+            self.win_pda3d.closed.connect(self._dock_pda3d)
+            self.pda3d.show()
+            self.pda3d.btn_pop.setText("Dock")
+            self.win_pda3d.show()
+            self.pda3d.restore_view()
+            self.pda3d.schedule()
+            self.map_split.setCurrentIndex(0)
+        else:
+            self.win_pda3d.close()                     # -> _dock_pda3d
+
+    def _dock_pda3d(self):
+        if self.win_pda3d is None:
+            return
+        w, self.win_pda3d = self.win_pda3d, None
+        self.pda3d.drop_view()
+        ph = self.map_split.widget(1)
+        self.map_split.removeTab(1)
+        if ph is not None:
+            ph.deleteLater()
+        self.map_split.insertTab(1, self.pda3d, "3D view")
+        self.map_split.setTabToolTip(1, "3D chromatogram: time × wavelength × absorbance")
+        self.pda3d.btn_pop.setText("Pop out")
+        self.map_split.setCurrentIndex(1)
+        self.pda3d.restore_view()
+        self.pda3d.schedule()
+        w.deleteLater()
+
+    def closeEvent(self, e):
+        if getattr(self, "win_pda3d", None) is not None:
+            self.win_pda3d.closed.disconnect()
+            self.win_pda3d.close()
+            self.win_pda3d = None
+        super().closeEvent(e)
+
     # ------------------------------------------------------------------ alignment
     @staticmethod
     def _vb_x(pw, vb):
@@ -729,7 +788,7 @@ class HPLCWindow(gv.MainWindow):
         cl, cr = self.chrom_pw.getAxis("left"), self.chrom_pw.getAxis("right")
         ml = self.pda_panel.pw.getAxis("left")
         aligned = self.grid is not None and self.map_split.isVisible() and self.map_split.currentIndex() == 0 \
-            and self.chrom_stack.currentIndex() == 0
+            and self.chrom_stack.currentIndex() == 0 and self.isVisible()
         self.pda_info.setVisible(aligned)
         if not aligned:
             cl.setWidth(None)
@@ -737,6 +796,9 @@ class HPLCWindow(gv.MainWindow):
             cr.setWidth(None)
             return
         base = 62
+        if not (self.chrom_pw.isVisible() and self.pda_panel.pw.isVisible()) \
+                or self.chrom_vb.width() < 40 or self.pda_panel.vb.width() < 40:
+            return                            # not laid out yet: measuring now gives nonsense widths
         c0, c1 = self._vb_x(self.chrom_pw, self.chrom_vb)
         m0, m1 = self._vb_x(self.pda_panel.pw, self.pda_panel.vb)
         wl_c = cl.fixedWidth or base
@@ -747,14 +809,20 @@ class HPLCWindow(gv.MainWindow):
         elif d < 0:
             wl_c = wl_c - d
         low = min(wl_c, wl_m) - base      # shrink back towards the base width
-        wl_c, wl_m = max(base, wl_c - low), max(base, wl_m - low)
+        wl_c = min(base + 120, max(base, wl_c - low))
+        wl_m = min(base + 120, max(base, wl_m - low))
         cl.setWidth(int(wl_c))
         ml.setWidth(int(wl_m))
-        # right edge: the box above the spectrum takes up the difference
-        dr = c1 - m1
-        if abs(dr) >= 1:
-            w = self.pda_info.width() + int(round(dr))
-            self.pda_info.setFixedWidth(max(80, w))
+        # right edge: the box above the spectrum takes up the difference.  Worked out from absolute
+        # positions (not step by step) and kept within limits, so it can never push the window wider.
+        top = self.pda_info.parentWidget()
+        r_top = top.mapToGlobal(QtCore.QPoint(top.width(), 0)).x()
+        cs = self.chrom_stack
+        inner = cs.mapToGlobal(QtCore.QPoint(cs.width(), 0)).x() - c1      # chromatogram's own right margin
+        w = int(round(r_top - m1 - inner))
+        w = max(120, min(420, w))
+        if abs(w - self.pda_info.width()) >= 1:
+            self.pda_info.setFixedWidth(w)
 
     def _update_pda_info(self):
         if self.grid is None or self.run is None:

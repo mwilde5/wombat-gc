@@ -169,6 +169,14 @@ class Model3DDialog(QtWidgets.QDialog):
 # =============================================================================
 # Main window
 # =============================================================================
+def _size_to_current(stack):
+    cur = stack.currentIndex()
+    for k in range(stack.count()):
+        pol = QtWidgets.QSizePolicy.Preferred if k == cur else QtWidgets.QSizePolicy.Ignored
+        stack.widget(k).setSizePolicy(pol, pol)
+    stack.updateGeometry()
+
+
 class MainWindow(SendMixin, QtWidgets.QMainWindow):
     sigHome = QtCore.Signal()
     sigCompare = QtCore.Signal(list)      # paths of the current run(s) to start a comparison with
@@ -378,6 +386,10 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         self.chrom_stack = QtWidgets.QStackedWidget()
         self.chrom_stack.addWidget(chrom_box)
         self.chrom_stack.addWidget(self.gx_split)
+        # only the page on show sets the minimum width (the hidden GCxGC page is wide and would otherwise
+        # stop the window fitting on smaller or scaled screens)
+        self.chrom_stack.currentChanged.connect(lambda i: _size_to_current(self.chrom_stack))
+        _size_to_current(self.chrom_stack)
 
         # ---- spectrum panel
         self.spec_pw, self.spec_vb = make_plot(self._spec_yrange, "m/z", "Abundance")
