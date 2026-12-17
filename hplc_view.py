@@ -171,25 +171,47 @@ class HPLCWindow(gv.MainWindow):
         self.pda_panel.btn_csv.clicked.connect(self.export_map_csv)
         self.pda_panel.btn_img.clicked.connect(self.export_map_image)
         self.pda_panel.btn_model.clicked.connect(self.export_map_model)
-        self.btn_3d = QtWidgets.QToolButton()
-        self.btn_3d.setText("3D view")
-        self.btn_3d.setCheckable(True)
-        self.btn_3d.setChecked(self.settings.value("hplc/3d", "true") == "true")
-        self.btn_3d.setToolTip("Show the 3D chromatogram (time × wavelength × absorbance) beside the map")
-        self.btn_3d.toggled.connect(self._toggle_3d)
-        hdr = self.pda_panel.layout().itemAt(0).layout()
-        hdr.insertWidget(1, self.btn_3d)
+        # UV spectrum beside the map, sharing its wavelength axis (as on the instrument software)
+        self.side_pw = pg.PlotWidget()
+        self.side_pw.getPlotItem().hideButtons()
+        self.side_pw.setMenuEnabled(False)
+        self.side_pw.setMouseEnabled(False, False)
+        self.side_pw.setBackground("w")
+        self.side_pw.setLabel("bottom", "mAU")
+        self.side_pw.getAxis("left").setWidth(34)
+        self.side_pw.setMinimumWidth(150)
+        self.side_pw.setMaximumWidth(260)
+        self.side_pw.setYLink(self.pda_panel.vb)
+        self.side_curve = self.side_pw.plot([], [], pen=pg.mkPen("#1f3b73", width=1.3))
+        self.side_wline = pg.InfiniteLine(angle=0, pen=pg.mkPen((120, 120, 120), width=1, style=QtCore.Qt.DashLine))
+        self.side_wline.hide()
+        self.side_pw.addItem(self.side_wline, ignoreBounds=True)
+        self.side_title = pg.TextItem("", color="#444", anchor=(1, 0))
+        self.side_title.setParentItem(self.side_pw.getPlotItem().vb)
+        self.side_pw.getPlotItem().vb.sigResized.connect(lambda *_: self._place_side_title())
+        for ax in (self.pda_panel.pw.getAxis("bottom"), self.side_pw.getAxis("bottom")):
+            ax.setHeight(42)
+        pv = self.pda_panel.layout()
+        for k in range(pv.count()):
+            lay = pv.itemAt(k).layout()
+            if lay is not None and lay.indexOf(self.pda_panel.pw) >= 0:
+                lay.insertWidget(1, self.side_pw)
+                lay.insertSpacing(2, 10)
+                break
+        self.pda_panel.hist.axis.setLabel("colour scale")
         self.pda_panel.sigClick.connect(self._map_click)
         self.pda_panel.sigRect.connect(self._map_rect)
         self.pda_panel.sigHover.connect(self._map_hover)
         self.pda3d = PDAView3D(self.pda_panel, self.settings)
         self.pda3d.btn_pop.setVisible(False)
-        self.map_split = QtWidgets.QSplitter(QtCore.Qt.Horizontal)
-        self.map_split.addWidget(self.pda_panel)
-        self.map_split.addWidget(self.pda3d)
-        self.map_split.setChildrenCollapsible(False)
-        self.map_split.setSizes([800, 480])
-        self.pda3d.setVisible(self.btn_3d.isChecked())
+        self.map_split = QtWidgets.QTabWidget()          # 2D map | 3D view, tabs underneath
+        self.map_split.setTabPosition(QtWidgets.QTabWidget.South)
+        self.map_split.setDocumentMode(True)
+        self.map_split.addTab(self.pda_panel, "2D map")
+        self.map_split.addTab(self.pda3d, "3D view")
+        self.map_split.setTabToolTip(1, "3D chromatogram: time × wavelength × absorbance")
+        self.map_split.setCurrentIndex(1 if self.settings.value("hplc/3d", "false") == "true" else 0)
+        self.map_split.currentChanged.connect(self._map_tab_changed)
         self.map_tline = pg.InfiniteLine(angle=90, pen=pg.mkPen((255, 255, 255, 200), width=1))
         self.map_wline = pg.InfiniteLine(angle=0, pen=pg.mkPen((255, 255, 255, 200), width=1,
                                                                style=QtCore.Qt.DashLine))
@@ -215,13 +237,38 @@ class HPLCWindow(gv.MainWindow):
         self.pda_panel.stops = cmaps.PRESETS[pal]
         self.pda_panel._apply_cmap()
 
+        # top-right: PDA details, in the space above the spectrum (keeps the chromatogram over the map)
+        self.pda_info = QtWidgets.QLabel()
+        self.pda_info.setTextFormat(QtCore.Qt.RichText)
+        self.pda_info.setAlignment(QtCore.Qt.AlignLeft | QtCore.Qt.AlignTop)
+        self.pda_info.setWordWrap(True)
+        self.pda_info.setStyleSheet("QLabel{background:#f6f7f9;border:1px solid #d6d9de;padding:6px;"
+                                    "font-size:11px;color:#333;}")
+        self.pda_info.setSizePolicy(QtWidgets.QSizePolicy.Fixed, QtWidgets.QSizePolicy.Ignored)
+        self.pda_info.setFixedWidth(200)
+        self.pda_info.hide()
+        top = QtWidgets.QWidget()
+        th = QtWidgets.QHBoxLayout(top)
+        th.setContentsMargins(0, 0, 0, 0)
+        th.setSpacing(0)
+        th.addWidget(self.chrom_stack, 1)
+        th.addWidget(self.pda_info)
         main = self.centralWidget()
         self.upper = QtWidgets.QSplitter(QtCore.Qt.Vertical)
         main.insertWidget(0, self.upper)
-        self.upper.addWidget(self.chrom_stack)
+        self.upper.addWidget(top)
         self.upper.addWidget(self.map_split)
+        # keep the chromatogram's plot area exactly over the map's
+        self._align_timer = QtCore.QTimer(self)
+        self._align_timer.setSingleShot(True)
+        self._align_timer.setInterval(0)
+        self._align_timer.timeout.connect(self._align_plots)
+        for vb in (self.chrom_vb, self.pda_panel.vb):
+            vb.sigResized.connect(self._align_timer.start)
+        self.map_split.currentChanged.connect(lambda *_: self._align_timer.start())
+        self.chrom_stack.currentChanged.connect(lambda *_: self._align_timer.start())
         self.upper.setChildrenCollapsible(False)
-        self.upper.setSizes([300, 300])
+        self.upper.setSizes([260, 360])
         main.setSizes([600, 340])
         self.map_split.setVisible(False)
 
@@ -509,10 +556,16 @@ class HPLCWindow(gv.MainWindow):
             if wl is not None and self.grid is not None:
                 self.map_wline.setValue(wl)
                 self.map_wline.show()
+                self.side_wline.setValue(wl)
+                self.side_wline.show()
             else:
                 self.map_wline.hide()
+                self.side_wline.hide()
         else:
             self.map_wline.hide()
+            self.side_wline.hide()
+        if self.grid is not None:
+            self._update_pda_info()
         self._refresh_tools()
 
     def _chrom_yrange(self, x0, x1):
@@ -567,6 +620,8 @@ class HPLCWindow(gv.MainWindow):
 
     # ------------------------------------------------------------------ gradient
     def _draw_gradient(self, *_):
+        if hasattr(self, "_align_timer"):
+            self._align_timer.start()
         g = self.hd.gradient if self.hd is not None else []
         self.chk_grad.setVisible(bool(g))
         self.settings.setValue("hplc/grad", str(self.chk_grad.isChecked()).lower())
@@ -595,6 +650,7 @@ class HPLCWindow(gv.MainWindow):
         self.map_split.setVisible(uv)
         if not uv:
             self.grid = None
+            self._align_timer.start()
             return
         r = self.run
         QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.WaitCursor)
@@ -612,6 +668,9 @@ class HPLCWindow(gv.MainWindow):
         if self.sel_idx.size:
             self.map_tline.setValue(float(r.times[int(self.sel_idx[0])]))
             self.map_tline.show()
+        self._update_side_spectrum()
+        self._update_pda_info()
+        self._align_timer.start()
 
     def _map_levels(self):
         """Colour range that isn't swamped by the detector's saturated region below ~200 nm."""
@@ -650,11 +709,107 @@ class HPLCWindow(gv.MainWindow):
             self.pda_panel._compute(keep_levels=False)
             self._map_levels()
 
-    def _toggle_3d(self, on):
+    def _map_tab_changed(self, i):
+        on = i == 1
         self.settings.setValue("hplc/3d", str(on).lower())
-        self.pda3d.setVisible(on)
         if on:
             self.pda3d.schedule()
+
+    # ------------------------------------------------------------------ alignment
+    @staticmethod
+    def _vb_x(pw, vb):
+        r = vb.sceneBoundingRect()
+        port = pw.viewport()
+        a = port.mapToGlobal(pw.mapFromScene(r.topLeft()))
+        b = port.mapToGlobal(pw.mapFromScene(r.bottomRight()))
+        return a.x(), b.x()
+
+    def _align_plots(self):
+        """Line up the chromatogram's plot area with the 2D map below it (same left and right edges)."""
+        cl, cr = self.chrom_pw.getAxis("left"), self.chrom_pw.getAxis("right")
+        ml = self.pda_panel.pw.getAxis("left")
+        aligned = self.grid is not None and self.map_split.isVisible() and self.map_split.currentIndex() == 0 \
+            and self.chrom_stack.currentIndex() == 0
+        self.pda_info.setVisible(aligned)
+        if not aligned:
+            cl.setWidth(None)
+            ml.setWidth(None)
+            cr.setWidth(None)
+            return
+        base = 62
+        c0, c1 = self._vb_x(self.chrom_pw, self.chrom_vb)
+        m0, m1 = self._vb_x(self.pda_panel.pw, self.pda_panel.vb)
+        wl_c = cl.fixedWidth or base
+        wl_m = ml.fixedWidth or base
+        d = c0 - m0                       # > 0: chromatogram starts further right
+        if d > 0:
+            wl_m, wl_c = wl_m + d, wl_c
+        elif d < 0:
+            wl_c = wl_c - d
+        low = min(wl_c, wl_m) - base      # shrink back towards the base width
+        wl_c, wl_m = max(base, wl_c - low), max(base, wl_m - low)
+        cl.setWidth(int(wl_c))
+        ml.setWidth(int(wl_m))
+        # right edge: the box above the spectrum takes up the difference
+        dr = c1 - m1
+        if abs(dr) >= 1:
+            w = self.pda_info.width() + int(round(dr))
+            self.pda_info.setFixedWidth(max(80, w))
+
+    def _update_pda_info(self):
+        if self.grid is None or self.run is None:
+            return
+        r = self.run
+        wls = self._wavelengths() if self.trace_combo.currentIndex() == 0 else []
+        bw = self.eic_tol.value()
+        det = getattr(getattr(self.hd, "pda", None), "detector", "") or "PDA"
+        rows = [("Detector", det),
+                ("Range", f"{r.wl.min():.0f}–{r.wl.max():.0f} nm"),
+                ("Resolution", f"{np.median(np.diff(r.wl)):.2f} nm"),
+                ("Sampling", f"{np.median(np.diff(r.times * 60)):.3g} s"),
+                ("Chromatogram", ", ".join(f"{w:g}" for w in wls) + f" nm (bw {bw:g} nm)" if wls
+                 else "max plot (≥210 nm)")]
+        if self.sel_idx.size:
+            i0, i1 = int(self.sel_idx[0]), int(self.sel_idx[-1])
+            t = r.times
+            rows.append(("Spectrum", f"{t[i0]:.3f} min" if i0 == i1 else f"{t[i0]:.3f}–{t[i1]:.3f} min"))
+            mz, ab = getattr(self, "cur_spec", (np.zeros(0), np.zeros(0)))
+            if mz.size:
+                lm = self._uv_maxima(mz, ab, 3)
+                if lm:
+                    rows.append(("λmax", ", ".join(f"{mz[j]:.0f}" for j in sorted(lm, key=lambda j: mz[j]))
+                                 + " nm"))
+        self.pda_info.setText("<b>PDA data</b><table cellspacing=0 cellpadding=1>" + "".join(
+            f"<tr><td style='color:#666;padding-right:6px'>{a}</td><td>{b}</td></tr>" for a, b in rows)
+            + "</table>")
+
+    def _update_side_spectrum(self):
+        if self.grid is None:
+            self.side_curve.setData([], [])
+            return
+        mz, ab = getattr(self, "cur_spec", (np.zeros(0), np.zeros(0)))
+        if not mz.size:
+            self.side_curve.setData([], [])
+            self.side_title.setText("")
+            return
+        self.side_curve.setData(ab, mz, connect="all")
+        ok = mz >= 205
+        top = float(ab[ok].max()) if ok.any() else float(ab.max())
+        lo = min(0.0, float(ab[ok].min()) if ok.any() else 0.0)
+        self.side_pw.getPlotItem().vb.setXRange(lo, top * 1.08 if top > 0 else 1, padding=0)
+        i0 = int(self.sel_idx[0]) if self.sel_idx.size else 0
+        self.side_title.setText(f"{self.run.times[i0]:.2f} min")
+        self._place_side_title()
+
+    def _place_side_title(self):
+        vb = self.side_pw.getPlotItem().vb
+        self.side_title.setPos(vb.width() - 4, 2)
+
+    def _refresh_spectrum(self, *a, **k):
+        super()._refresh_spectrum(*a, **k)
+        if hasattr(self, "side_pw"):
+            self._update_side_spectrum()
+            self._update_pda_info()
 
     def _map_click(self, x, y):
         if self.run is None or self.grid is None:
@@ -713,13 +868,41 @@ class HPLCWindow(gv.MainWindow):
             QtWidgets.QMessageBox.information(self, APP_NAME, "The 2D map needs PDA / DAD data (all wavelengths).")
             return
         fn, opts, use_view = self._image_target("2d", f"{self.run.name} – PDA (time × wavelength)",
-                                                f"{self.run.name}_PDA_map")
+                                                f"{self.run.name}_PDA_map",
+                                                extras=[("with_traces", "Chromatogram above and spectrum at the "
+                                                         "side, as on screen", True)])
         if not fn:
             return
         (xa, xb), (ya, yb) = self.pda_panel.vb.viewRange()
         lo, hi = self.pda_panel.levels()
         opts.pop("show_blobs", None)
         hl = [(w, f"{w:g} nm") for w in self._wavelengths()] if self.trace_combo.currentIndex() == 0 else []
+        zl = {"sqrt": "√absorbance", "log": "log₁₀(1 + absorbance)"}.get(self.pda_panel.scale_name,
+                                                                            "Absorbance (mAU)")
+        if opts.pop("with_traces", False):
+            mz, ab = getattr(self, "cur_spec", (np.zeros(0), np.zeros(0)))
+            i0 = int(self.sel_idx[0]) if self.sel_idx.size else None
+            wls = self._wavelengths()
+            ov = []
+            if self.trace_combo.currentIndex() == 0 and len(wls) > 1:
+                bw = self.eic_tol.value()
+                ov = [(f"{w:g} nm", self.run.chromatogram(w, bw), OVERLAY_COLOURS[k % len(OVERLAY_COLOURS)])
+                      for k, w in enumerate(wls[1:])]
+            tl = self.trace_key.replace(" (bw ", ", bw ").replace(" nm)", " nm")
+            try:
+                px.pda_figure(fn, self.pda_panel.Mdisp, self.grid.extent, self.run.times, self.trace_y, mz, ab,
+                              xlim=(xa, xb) if use_view else None, ylim=(ya, yb) if use_view else None,
+                              cmap=self.pda_panel.mpl_cmap(), scale=self.pda_panel.scale_name, levels=(lo, hi),
+                              chrom_label=self.chrom_pw.getAxis("left").labelText or "Absorbance (mAU)",
+                              trace_label=(f"{wls[0]:g} nm" if ov else tl), overlays=ov,
+                              spec_label=(f"{self.run.times[i0]:.2f} min" if i0 is not None and mz.size else ""),
+                              hlines=hl, vline=float(self.run.times[i0]) if i0 is not None else None,
+                              zlabel=zl, **opts)
+            except Exception as e:
+                QtWidgets.QMessageBox.critical(self, APP_NAME, f"Export failed:\n{e}")
+                return
+            self._done(fn)
+            return
         try:
             px.gcxgc_figure(fn, self.pda_panel.Mdisp, self.grid.extent, xlim=(xa, xb) if use_view else None,
                             ylim=(ya, yb) if use_view else None, cmap=self.pda_panel.mpl_cmap(),

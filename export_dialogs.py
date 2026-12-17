@@ -65,6 +65,13 @@ class ImageExportDialog(QtWidgets.QDialog):
             f.addRow("Smoothing", self.interp)
             f.addRow("", self.cbar)
             f.addRow("", self.blobs_chk)
+            self.blobs_chk.setVisible(not extras)
+            self.extra_boxes = {}
+            for key, label, default in (extras or []):
+                cb = QtWidgets.QCheckBox(label)
+                cb.setChecked(g(f"{kind}_{key}", "true" if default else "false") == "true")
+                self.extra_boxes[key] = cb
+                f.addRow("", cb)
             note = QtWidgets.QLabel("Colours, scale and the colour range (noise floor / saturation) "
                                     "are taken from the screen.")
             note.setWordWrap(True)
@@ -145,6 +152,9 @@ class ImageExportDialog(QtWidgets.QDialog):
             o.pop("color", None)
             o.update(interpolation=["bicubic", "bilinear", "nearest"][self.interp.currentIndex()],
                      colorbar=self.cbar.isChecked(), show_blobs=self.blobs_chk.isChecked())
+            for key, cb in self.extra_boxes.items():
+                s.setValue(f"img/{self.kind}_{key}", str(cb.isChecked()).lower())
+                o[key] = cb.isChecked()
         elif self.kind not in ("chrom", "spec"):
             for key, cb in self.extra_boxes.items():
                 s.setValue(f"img/{self.kind}_{key}", str(cb.isChecked()).lower())

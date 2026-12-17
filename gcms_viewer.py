@@ -2186,8 +2186,9 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         if fn:
             self._done(fn)
 
-    def _image_target(self, kind, default_title, default_stem, mirror_name=None):
-        dlg = ImageExportDialog(self, kind, default_title, self.settings, mirror_name, send_to=self._send_to)
+    def _image_target(self, kind, default_title, default_stem, mirror_name=None, extras=None):
+        dlg = ImageExportDialog(self, kind, default_title, self.settings, mirror_name, extras=extras,
+                                send_to=self._send_to)
         if dlg.exec() != QtWidgets.QDialog.Accepted:
             return None, None, None
         opts, use_view = dlg.options()

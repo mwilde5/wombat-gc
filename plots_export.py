@@ -349,6 +349,80 @@ def gcxgc_figure(path, M, extent, *, xlim=None, ylim=None, cmap="turbo", scale="
     plt.close(fig)
 
 
+def pda_figure(path, M, extent, t, chrom, wl, spec, *, xlim=None, ylim=None, cmap="turbo", scale="linear",
+               levels=None, interpolation="bicubic", colorbar=True, title="", width_mm=180, height_mm=130, dpi=600,
+               font=9, chrom_label="Absorbance (mAU)", trace_label="", spec_label="", hlines=(), vline=None,
+               overlays=(), zlabel="Absorbance (mAU)", **_):
+    """
+    PDA / DAD figure laid out as on the instrument software: chromatogram on top, the time × wavelength
+    map below it on the same time axis, and the UV spectrum at the right on the same wavelength axis.
+    M: (time points × wavelengths) on the uniform grid given by extent = (t0, t1, wl0, wl1).
+    """
+    from gcxgc import transform
+    T = transform(np.asarray(M, float), scale)
+    fig = _fig(width_mm, height_mm)
+    gs = fig.add_gridspec(2, 2, width_ratios=[4.2, 1], height_ratios=[1, 1.25])
+    axc = fig.add_subplot(gs[0, 0])
+    axm = fig.add_subplot(gs[1, 0], sharex=axc)
+    axs = fig.add_subplot(gs[1, 1], sharey=axm)
+    axk = fig.add_subplot(gs[0, 1])
+    axk.axis("off")
+    t, chrom = np.asarray(t, float), np.asarray(chrom, float)
+    axc.plot(t, chrom, lw=0.8, color="#1f3b73", label=trace_label or None)
+    for lab, y, col in overlays:
+        axc.plot(t, y, lw=0.7, color=col, label=lab)
+    if overlays:
+        axc.legend(fontsize=font - 2, frameon=False, loc="upper right")
+    axc.set_ylabel(chrom_label, fontsize=font)
+    axc.tick_params(labelbottom=False, labelsize=font, width=0.6, length=3)
+    for side in ("top", "right"):
+        axc.spines[side].set_visible(False)
+    if title:
+        axc.set_title(title, fontsize=font, loc="left")
+    vmin, vmax = levels if levels else (float(np.percentile(T, 5)), float(np.percentile(T, 99.5)))
+    im = axm.imshow(T.T, origin="lower", aspect="auto", extent=extent, cmap=cmap, vmin=vmin, vmax=vmax,
+                    interpolation=interpolation, interpolation_stage="data", rasterized=True)
+    x0, x1 = xlim or extent[:2]
+    y0, y1 = ylim or extent[2:]
+    axm.set_xlim(x0, x1)
+    axm.set_ylim(y0, y1)
+    axm.set_xlabel("Retention time (min)", fontsize=font)
+    axm.set_ylabel("Wavelength (nm)", fontsize=font)
+    axm.tick_params(labelsize=font, width=0.6, length=3)
+    for yv, lab in hlines:
+        axm.axhline(yv, lw=0.6, ls="--", color="white")
+        axs.axhline(yv, lw=0.5, ls="--", color="#999999")
+    if vline is not None:
+        axm.axvline(vline, lw=0.6, color="white")
+        axc.axvline(vline, lw=0.5, ls=":", color="#777777")
+    m = (t >= x0) & (t <= x1)
+    if m.any():
+        lo, hi = float(chrom[m].min()), float(chrom[m].max())
+        for _, y, _c in overlays:
+            hi = max(hi, float(np.asarray(y)[m].max()))
+        axc.set_ylim(min(0.0, lo), hi * 1.08 if hi > 0 else 1)
+    wl, spec = np.asarray(wl, float), np.asarray(spec, float)
+    if wl.size:
+        axs.plot(spec, wl, lw=0.8, color="#1f3b73")
+        ok = (wl >= max(205, y0)) & (wl <= y1)
+        top = float(spec[ok].max()) if ok.any() else float(spec.max())
+        axs.set_xlim(min(0.0, float(spec[ok].min()) if ok.any() else 0.0), top * 1.1 if top > 0 else 1)
+    axs.set_xlabel("Absorbance (mAU)", fontsize=font)
+    axs.tick_params(labelleft=False, labelsize=font - 1, width=0.6, length=3)
+    if spec_label:
+        axs.set_title(spec_label, fontsize=font - 1)
+    for side in ("top", "right"):
+        axs.spines[side].set_visible(False)
+    if colorbar:
+        cax = axk.inset_axes([0.08, 0.12, 0.84, 0.1])
+        cb = fig.colorbar(im, cax=cax, orientation="horizontal")
+        cb.ax.tick_params(labelsize=font - 2, width=0.5, length=2)
+        cb.set_label(zlabel, fontsize=font - 1)
+    fig.align_ylabels([axc, axm])
+    fig.savefig(path, dpi=dpi)
+    plt.close(fig)
+
+
 def _spread_labels(xs, min_gap):
     """Shift label x positions apart (keeps order) so neighbouring labels don't overlap."""
     xs = np.asarray(xs, float)
