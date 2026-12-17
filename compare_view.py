@@ -18,6 +18,7 @@ import hashlib
 
 import gcms_reader as gr
 import gcxgc as gx
+import hplc
 import lcms
 import ms_library as ml
 from compare_spectra import SpecPanel, header as spec_header, match_arrays
@@ -58,6 +59,9 @@ class Sample:
     fold: object = None          # gcxgc.Fold for modulated (GCxGC) runs
     M: np.ndarray | None = None  # folded matrix of y
     lc: object = None            # lcms.LCData for LC-MS files (all polarities)
+    hd: object = None            # hplc.HPLCData for HPLC-UV / PDA / RI files
+    hkey: str = ""               # which of its data sets is shown
+    y_raw: np.ndarray | None = None   # trace before blank subtraction
 
     @property
     def t(self):
@@ -98,59 +102,8 @@ class Group:
         return [k for k, p in self.peaks.items() if p is not None]
 
 
-def estimate_noise(y, seg=60):
-    """Baseline noise: standard deviation about a straight line in short stretches of the trace,
-    taking the quiet ones (20th percentile). Robust to drift, solvent peaks and smooth,
-    oversampled detector signals."""
-    y = np.asarray(y, float)
-    n = y.size // seg
-    if n < 5:
-        return float(np.std(y)) or 1.0
-    Y = y[:n * seg].reshape(n, seg)
-    x = np.arange(seg) - (seg - 1) / 2
-    slope = (Y * x).sum(axis=1) / (x * x).sum()
-    resid = Y - Y.mean(axis=1, keepdims=True) - slope[:, None] * x
-    sd = np.sort(resid.std(axis=1))
-    sd = sd[sd > 0]
-    return float(sd[int(0.2 * sd.size)]) if sd.size else 1.0
-
-
-def find_peaks_auto(t, y, noise, min_snr=20.0, min_rel=0.005, max_peaks=80):
-    """Simple chromatographic peak finder -> list of (t_start, t_end) windows."""
-    from scipy.signal import find_peaks, savgol_filter
-    y = np.asarray(y, float)
-    ys = savgol_filter(y, 7, 2) if y.size > 15 else y
-    base = float(np.median(ys))
-    # reference height for "% of largest": ignore a big early solvent peak
-    i_max = int(np.argmax(ys))
-    top = float(ys[i_max] - base) or 1.0
-    if i_max < 0.3 * ys.size:
-        j0, j1 = i_max, i_max
-        while j0 > 0 and ys[j0 - 1] > base + 0.01 * top:
-            j0 -= 1
-        while j1 < ys.size - 1 and ys[j1 + 1] > base + 0.01 * top:
-            j1 += 1
-        rest = np.concatenate([ys[:j0], ys[j1 + 1:]])
-        if rest.size:
-            top = float(rest.max() - base) or top
-    idx, props = find_peaks(ys, prominence=max(min_snr * noise, min_rel * top), width=2)
-    if idx.size == 0:
-        return []
-    order = np.argsort(props["prominences"])[::-1][:max_peaks]
-    out = []
-    n = y.size
-    for k in sorted(idx[order]):
-        apex = ys[k]
-        lo = k
-        floor = np.median(ys) + 3 * noise
-        while lo > 0 and ys[lo - 1] <= ys[lo] and ys[lo] > floor + 0.002 * apex:
-            lo -= 1
-        hi = k
-        while hi < n - 1 and ys[hi + 1] <= ys[hi] and ys[hi] > floor + 0.002 * apex:
-            hi += 1
-        if hi - lo >= 3:
-            out.append((float(t[lo]), float(t[hi])))
-    return out
+estimate_noise = integ.estimate_noise
+find_peaks_auto = integ.find_peaks_auto
 
 
 def spectrum_match(run_a, i_a, run_b, i_b):
@@ -244,7 +197,8 @@ class CompareWindow(ToolWindow):
         mb = self.menuBar()
         fm = mb.addMenu("&File")
         fm.addAction("Add sample (.D folder)…", self.add_folder_dialog).setShortcut("Ctrl+O")
-        fm.addAction("Add sample file (.cdf / .ch / LC-MS .raw, .mzML)…", self.add_file_dialog).setShortcut("Ctrl+Shift+O")
+        fm.addAction("Add sample file (.cdf / .ch / LC-MS .raw, .mzML / HPLC .lcd, .lcb, .dx)…",
+                      self.add_file_dialog).setShortcut("Ctrl+Shift+O")
         fm.addSeparator()
         fm.addAction("Export comparison table (Excel/CSV)…", self.export_table).setShortcut("Ctrl+T")
         fm.addAction("Export image…", self.export_image).setShortcut("Ctrl+E")
@@ -339,6 +293,33 @@ class CompareWindow(ToolWindow):
         for k, txt in integ.BASELINES.items():
             self.base_combo.addItem(txt, k)
         tb2.addWidget(self.base_combo)
+        tb2.addSeparator()
+        tb2.addWidget(QtWidgets.QLabel(" Subtract "))
+        self.blank_combo = QtWidgets.QComboBox()
+        self.blank_combo.addItem("no blank", -1)
+        self.blank_combo.setToolTip("Subtract a blank run (e.g. a solvent blank) from every other sample before "
+                                    "integrating")
+        self.blank_combo.currentIndexChanged.connect(lambda *_: self._trace_changed())
+        tb2.addWidget(self.blank_combo)
+        self.uv_sep = tb2.addSeparator()
+        self.uv_lab = tb2.addWidget(QtWidgets.QLabel(" HPLC λ "))
+        self.uv_wl = QtWidgets.QDoubleSpinBox()
+        self.uv_wl.setRange(150, 1100)
+        self.uv_wl.setDecimals(0)
+        self.uv_wl.setSuffix(" nm")
+        self.uv_wl.setValue(float(self.settings.value("cmp/uvwl", 254)))
+        self.uv_wl.setToolTip("Wavelength for HPLC samples: PDA / DAD data are extracted here; detector channels "
+                              "use the channel nearest this wavelength")
+        self.uv_wl.editingFinished.connect(self._uv_changed)
+        self.uv_wl_act = tb2.addWidget(self.uv_wl)
+        self.uv_bw = QtWidgets.QDoubleSpinBox()
+        self.uv_bw.setRange(1, 100)
+        self.uv_bw.setDecimals(0)
+        self.uv_bw.setPrefix("bw ")
+        self.uv_bw.setSuffix(" nm")
+        self.uv_bw.setValue(float(self.settings.value("cmp/uvbw", 4)))
+        self.uv_bw.editingFinished.connect(self._uv_changed)
+        self.uv_bw_act = tb2.addWidget(self.uv_bw)
         self.lc_sep = tb2.addSeparator()
         self.lc_pol_lab = tb2.addWidget(QtWidgets.QLabel(" LC-MS "))
         self.lc_pol = QtWidgets.QComboBox()
@@ -511,7 +492,8 @@ class CompareWindow(ToolWindow):
             return
         start = self.settings.value("cmp_dir", os.path.expanduser("~"))
         fns, _ = QtWidgets.QFileDialog.getOpenFileNames(
-            self, "Add samples", start, "Chromatograms (*.cdf *.nc *.ms *.MS *.ch *.CH);;All files (*)")
+            self, "Add samples", start,
+            "Chromatograms (*.cdf *.nc *.ms *.MS *.ch *.CH *.lcd *.lcb *.dx *.raw *.mzML *.mzXML);;All files (*)")
         for fn in fns[:MAX_SAMPLES - len(self.samples)]:
             self.settings.setValue("cmp_dir", os.path.dirname(fn))
             self.add_path(fn)
@@ -536,7 +518,29 @@ class CompareWindow(ToolWindow):
                         self.add_path(d)
                     return
             lc = None
-            if p.lower().endswith((".raw", ".mzml", ".mzxml")):
+            hd = None
+            low = p.lower()
+            if low.endswith(".lcb"):
+                files = hplc.batch_files(p)
+                QtWidgets.QApplication.restoreOverrideCursor()
+                if not files:
+                    self.error("No data files (.lcd) from this batch were found in the batch file's folder.")
+                    return
+                for f in files[:MAX_SAMPLES - len(self.samples)]:
+                    self.add_path(f)
+                if len(files) > MAX_SAMPLES:
+                    self.status.showMessage(f"The batch has {len(files)} files – the first {MAX_SAMPLES} were added",
+                                            8000)
+                return
+            if low.endswith((".lcd", ".dx")) or (os.path.isdir(p) and hplc.has_agilent_lc(p)):
+                hd = hplc.read_any(p)
+                if not self.samples:
+                    if hd.pda is not None and hd.pda.default_wl:
+                        self.uv_wl.setValue(hd.pda.default_wl)
+                    elif hd.channels and hd.channels[0].wavelength:
+                        self.uv_wl.setValue(hd.channels[0].wavelength)
+                run = None
+            elif p.lower().endswith((".raw", ".mzml", ".mzxml")):
                 lc = lcms.read_any(p)
                 run = self._lc_run(lc)
             elif p.lower().endswith(".ch") and os.path.isfile(p):
@@ -550,7 +554,11 @@ class CompareWindow(ToolWindow):
         QtWidgets.QApplication.restoreOverrideCursor()
         used = {s.colour for s in self.samples}
         colour = next(c for c in COLOURS if c not in used)
-        s = Sample(path=p, run=run, name=run.name, colour=colour, lc=lc)
+        if hd is not None:
+            key = self._hplc_key(hd)
+            run = hplc.make_run(hd, key)
+        s = Sample(path=p, run=run, name=run.name, colour=colour, lc=lc, hd=hd,
+                   hkey=self._hplc_key(hd) if hd is not None else "")
         self.samples.append(s)
         self._set_fold(s)
         self._compute_trace(len(self.samples) - 1)
@@ -584,6 +592,43 @@ class CompareWindow(ToolWindow):
         any_lc = any(s.lc is not None for s in self.samples)
         for a in (self.lc_sep, self.lc_pol_lab, self.lc_pol_act, self.ppm_act):
             a.setVisible(any_lc)
+        any_hd = any(s.hd is not None for s in self.samples)
+        for a in (self.uv_sep, self.uv_lab, self.uv_wl_act, self.uv_bw_act):
+            a.setVisible(any_hd)
+        # blank choices
+        cur = self.blank_combo.currentData()
+        self.blank_combo.blockSignals(True)
+        self.blank_combo.clear()
+        self.blank_combo.addItem("no blank", -1)
+        for k, smp in enumerate(self.samples):
+            self.blank_combo.addItem(f"blank: {smp.name}", k)
+        i = self.blank_combo.findData(cur if cur is not None and cur < len(self.samples) else -1)
+        self.blank_combo.setCurrentIndex(max(0, i))
+        self.blank_combo.blockSignals(False)
+
+    # ------------------------------------------------------------------ HPLC
+    def _hplc_key(self, hd):
+        if hd.pda is not None:
+            return "pda"
+        w = self.uv_wl.value()
+        uv = [c for c in hd.channels if c.wavelength]
+        if uv:
+            return min(uv, key=lambda c: abs(c.wavelength - w)).key
+        return hd.channels[0].key if hd.channels else "pda"
+
+    def _uv_changed(self):
+        self.settings.setValue("cmp/uvwl", self.uv_wl.value())
+        self.settings.setValue("cmp/uvbw", self.uv_bw.value())
+        changed = False
+        for smp in self.samples:
+            if smp.hd is not None:
+                key = self._hplc_key(smp.hd)
+                if key != smp.hkey:
+                    smp.run = hplc.make_run(smp.hd, key)
+                    smp.hkey = key
+                changed = True
+        if changed:
+            self._trace_changed()
 
     def _lc_polarity_changed(self, *_):
         self.settings.setValue("cmp/lcpol", self.lc_pol.currentData())
@@ -621,7 +666,11 @@ class CompareWindow(ToolWindow):
         t = self.stable
         t.setRowCount(len(self.samples))
         for r, s in enumerate(self.samples):
-            set_row(t, r, ["", s.name, f"{s.shift:+.3f}", s.run.trace_name if not s.run.has_spectra else "MS"],
+            det = ("PDA" if isinstance(s.run, hplc.UVRun) else s.run.trace_name) if s.hd is not None else \
+                (s.run.trace_name if not s.run.has_spectra else "MS")
+            if self.blank_combo.currentData() == r:
+                det += " (blank)"
+            set_row(t, r, ["", s.name, f"{s.shift:+.3f}", det],
                     editable=(1, 2))
             chk = QtWidgets.QTableWidgetItem()
             chk.setFlags(QtCore.Qt.ItemIsUserCheckable | QtCore.Qt.ItemIsEnabled | QtCore.Qt.ItemIsSelectable)
@@ -678,17 +727,35 @@ class CompareWindow(ToolWindow):
         return vals
 
     def trace_label(self):
-        if self.trace_combo.currentIndex() == 1 and self._eic_masses():
-            return "EIC m/z " + ", ".join(f"{m:g}" for m in self._eic_masses())
-        return "TIC / signal"
+        if any(smp.hd is not None for smp in self.samples):
+            lab = f"{self.uv_wl.value():g} nm"
+        elif self.trace_combo.currentIndex() == 1 and self._eic_masses():
+            lab = "EIC m/z " + ", ".join(f"{m:g}" for m in self._eic_masses())
+        else:
+            lab = "TIC / signal"
+        b = self.blank_combo.currentData() if hasattr(self, "blank_combo") else -1
+        if b is not None and 0 <= b < len(self.samples):
+            lab += " − blank"
+        return lab
 
     def _compute_trace(self, k):
         s = self.samples[k]
-        if self.trace_combo.currentIndex() == 1 and s.run.has_spectra and self._eic_masses():
+        if isinstance(s.run, hplc.UVRun):
+            s.y = s.run.chromatogram(self.uv_wl.value(), self.uv_bw.value())
+        elif s.hd is not None:
+            s.y = np.asarray(s.run.tic, float)
+        elif self.trace_combo.currentIndex() == 1 and s.run.has_spectra and self._eic_masses():
             tol = self.ppm.value() if isinstance(s.run, lcms.HRRun) else 0.5
             s.y = np.sum([s.run.eic(m, tol) for m in self._eic_masses()], axis=0).astype(float)
         else:
             s.y = np.asarray(s.run.tic, float)
+        s.y_raw = s.y
+        b = self.blank_combo.currentData() if hasattr(self, "blank_combo") else -1
+        if b is not None and 0 <= b < len(self.samples) and b != k:
+            bl = self.samples[b]
+            if bl.y_raw is None:
+                self._compute_trace(b)
+            s.y = s.y_raw - np.interp(s.run.times, bl.run.times, bl.y_raw, left=0.0, right=0.0)
         s.noise = estimate_noise(s.y)
         if s.fold is not None:
             s.M = s.fold.matrix(s.y)
@@ -697,7 +764,12 @@ class CompareWindow(ToolWindow):
         if self.trace_combo.currentIndex() == 1 and not self._eic_masses():
             self.eic_edit.setFocus()
             return
-        for k in range(len(self.samples)):
+        b = self.blank_combo.currentData() if hasattr(self, "blank_combo") else -1
+        order = list(range(len(self.samples)))
+        if b is not None and 0 <= b < len(order):
+            order.remove(b)
+            order.insert(0, b)                 # the blank first, so the others can use it
+        for k in order:
             self._compute_trace(k)
         # re-integrate every peak on the new trace (same windows)
         for g in self.groups:
@@ -1234,6 +1306,10 @@ class CompareWindow(ToolWindow):
         mz, ab = np.asarray(spec[0], float), np.asarray(spec[1], float)
         if ab.size == 0 or ab.max() <= 0:
             return None
+        if isinstance(s.run, hplc.UVRun):          # UV: keep the whole spectrum (a continuous curve)
+            m = mz >= 200
+            top = ab[m].max() if m.any() else ab.max()
+            return mz, 100.0 * ab / top if top > 0 else ab
         keep = ab > ab.max() * 0.001
         return mz[keep], 100.0 * ab[keep] / ab.max()
 
@@ -1246,16 +1322,18 @@ class CompareWindow(ToolWindow):
         ref = specs.get(ref_k)
         allmz = [sp[0] for sp in specs.values() if sp is not None]
         xr = None
+        uv = any(isinstance(smp.run, hplc.UVRun) for smp in self.samples)
         if allmz:
             lo = min(float(m.min()) for m in allmz)
             hi = max(float(m.max()) for m in allmz)
-            xr = (max(0.0, np.floor(lo / 10) * 10 - 5), np.ceil(hi / 10) * 10 + 5)
+            xr = (max(0.0, np.floor(lo / 10) * 10 - 5), np.ceil(hi / 10) * 10 + 5) if not uv else \
+                (max(lo, 200.0), hi)
         libs = self._libs(quiet=True) if self.lib_chk.isChecked() else None
         for k, (s, pnl) in enumerate(zip(self.samples, self.spec_panels)):
             dec = int(s.run.metadata.get("mz_label_decimals", 0) or 0)
             if not s.run.has_spectra:
                 pnl.set_spectrum(None, spec_header(s.name, s.colour, s.run.trace_name),
-                                 message=f"{s.run.trace_name}: no mass spectra")
+                                 message=f"{s.run.trace_name}: no spectra")
                 continue
             i = self.spec_idx.get(k)
             sp = specs.get(k)
@@ -1271,13 +1349,17 @@ class CompareWindow(ToolWindow):
             if k != ref_k and ref is not None and sp is not None:
                 match = match_arrays(sp, ref, 0 if dec == 0 else 2)
             hit = None
-            if libs and sp is not None:
+            if isinstance(s.run, hplc.UVRun) and k != ref_k and ref is not None and sp is not None:
+                import hplc_tools as ht
+                sim = ht.similarity(sp[0], sp[1], ref[0], ref[1])
+                match = int(round(sim * 999)) if not np.isnan(sim) else None
+            if libs and sp is not None and not isinstance(s.run, hplc.UVRun):
                 hits = ml.search_all(libs, sp[0], sp[1], top=1,
                                      ei_only=self.settings.value("lib/ei_only", "true") == "true")
                 hit = hits[0] if hits else None
             pnl.set_spectrum(sp, spec_header(s.name, s.colour, where, match, hit, " ".join(note)),
                              ref=ref if (self.mirror_chk.isChecked() and k != ref_k) else None,
-                             decimals=dec, xrange=xr)
+                             decimals=dec, xrange=xr, uv=isinstance(s.run, hplc.UVRun))
 
     # ------------------------------------------------------------------ library search
     def _libs(self, quiet=False):
@@ -1759,7 +1841,7 @@ class CompareWindow(ToolWindow):
         h = ["#", "¹tR (min)", "²tR (s)"] if self.is2d() else ["#", "RT (min)"]
         h += ["Compound / note"] + [s.name for s in self.samples] + ["Found in"]
         if self._has_ms():
-            h += ["MS match (min)", "Library ID"]
+            h += ["Spectrum match (min)", "Library ID"]
         return h
 
     def _fill_table(self):
@@ -1778,7 +1860,7 @@ class CompareWindow(ToolWindow):
             row = [gi + 1] + ([f"{g.rt1:.3f}", f"{g.rt2:.3f}"] if self.is2d() else [f"{g.rt:.3f}"]) + [g.note]
             row += [self._fmt(self._value(gi, k)) for k in range(n)]
             row += [f"{len(g.found())}/{n}"]
-            if "MS match (min)" in h:
+            if "Spectrum match (min)" in h:
                 vals = [v for v in g.ms_match.values() if v is not None]
                 row += [str(min(vals)) if vals else "", self.lib_text(g)]
             set_row(t, gi, row, editable=(lead,))
@@ -1875,7 +1957,7 @@ class CompareWindow(ToolWindow):
         h += [f"{s.name} ({label})" for s in self.samples] + ["Found in"]
         has_ms = self._has_ms()
         if has_ms and not short:
-            h += ["Lowest MS match"]
+            h += ["Lowest spectrum match"]
         if has_ms and any(g.lib for g in self.cur()):
             h += ["Library ID"]
         rows = []

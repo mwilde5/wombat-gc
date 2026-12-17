@@ -838,7 +838,10 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         b_cp.setToolTip("Copies a short table (peak, RT, area, area %, name). Paste into Word/PowerPoint "
                         "for a formatted table, or into Excel")
         b_cp.clicked.connect(self.copy_peaks)
-        for k, b in enumerate((b_del, b_clr, b_cp, b_exp)):
+        self.btn_auto_int = QtWidgets.QPushButton("Auto-integrate…")
+        self.btn_auto_int.setToolTip("Find and integrate every peak in the chromatogram shown (or in the zoomed region)")
+        self.btn_auto_int.clicked.connect(self.auto_integrate)
+        for k, b in enumerate((self.btn_auto_int, b_del, b_clr, b_cp, b_exp)):
             h.addWidget(b, k // 2, k % 2)
         v.addLayout(h)
         self.peak_hint = QtWidgets.QLabel(self.HINT_1D)
@@ -1004,7 +1007,13 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
                                 f"{run.times[0]:.2f}–{run.times[-1]:.2f} min" + (f"  ·  {msg}" if msg else ""),
                                 10000)
 
+    def _uv(self):
+        """True for UV / PDA data: spectra are absorbance against wavelength."""
+        return self.run is not None and self.run.metadata.get("spectrum_kind") == "uv"
+
     def _area_unit(self):
+        if self._uv():
+            return "mAU"
         if self.run is None or self.run.has_spectra:
             return "counts"
         return self.run.metadata.get("signal_unit") or "signal"
@@ -1034,7 +1043,7 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         if not ms:
             self.spec_curve.setData([], [])
             self.set_mirror(None, None)
-            self.spec_title.setText(f"No mass spectra - {self.run.trace_name} detector data")
+            self.spec_title.setText(f"No spectra - {self.run.trace_name} detector data")
 
     # ------------------------------------------------------------ GCxGC fold / view
     def _make_fold(self):
@@ -1395,26 +1404,40 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
             self.cur_spec = (np.zeros(0), np.zeros(0))
             i = int(self.sel_idx[0])
             where = self._sel_description((i, i)).replace(f"scan {i + 1} @ ", "")
-            self.spec_title.setText(f"No mass spectra - {self.run.trace_name} detector data   ·   "
+            self.spec_title.setText(f"No spectra - {self.run.trace_name} detector data   ·   "
                                     f"{where}: {self.run.tic[i]:,.1f} {self.run.metadata.get('signal_unit', '')}")
             return
         mz, ab, desc = self._compute_spectrum()
         self.cur_spec = (mz, ab)
         self.cur_spec_desc = desc
         rel = self.chk_rel.isChecked()
-        y = ab / ab.max() * 100 if (rel and ab.size and ab.max() > 0) else ab
+        uv = self._uv()
+        ref = ab[mz >= 200].max() if (uv and np.any(mz >= 200)) else (ab.max() if ab.size else 0)
+        y = ab / ref * 100 if (rel and ab.size and ref > 0) else ab
         self.spec_y = y
-        xs = np.repeat(mz, 2)
-        ys = np.zeros(xs.size)
-        ys[1::2] = y
-        self.spec_curve.setData(xs, ys)
-        self.spec_pw.setLabel("left", "Relative abundance (%)" if rel else "Abundance")
-        base = f"   ·   base {mz[np.argmax(ab)]:.{self.run.metadata.get('mz_label_decimals', 1)}f}" if ab.size else ""
+        if uv:
+            self.spec_curve.setData(mz, y, connect="all")
+            self.spec_pw.setLabel("left", "Relative absorbance (%)" if rel else "Absorbance (mAU)")
+            self.spec_pw.setLabel("bottom", "Wavelength (nm)")
+            lm = self._uv_maxima(mz, y, 3)
+            base = ("   ·   λmax " + ", ".join(f"{mz[j]:.0f}" for j in sorted(lm, key=lambda j: mz[j])) + " nm") \
+                if lm else ""
+        else:
+            xs = np.repeat(mz, 2)
+            ys = np.zeros(xs.size)
+            ys[1::2] = y
+            self.spec_curve.setData(xs, ys, connect="pairs")
+            self.spec_pw.setLabel("left", "Relative abundance (%)" if rel else "Abundance")
+            self.spec_pw.setLabel("bottom", "m/z")
+            base = f"   ·   base {mz[np.argmax(ab)]:.{self.run.metadata.get('mz_label_decimals', 1)}f}" if ab.size else ""
         self.spec_title.setText(f"{desc}{base}")
         self.spec_title.setToolTip(f"{desc}{base}")
         r = self.run
-        lo = np.floor(r.mz.min() / 10) * 10 - 5 if r.mz.size else 0
-        hi = np.ceil(r.mz.max() / 10) * 10 + 5 if r.mz.size else 100
+        if uv:
+            lo, hi = float(np.floor(r.mz.min())), float(np.ceil(r.mz.max()))
+        else:
+            lo = np.floor(r.mz.min() / 10) * 10 - 5 if r.mz.size else 0
+            hi = np.ceil(r.mz.max() / 10) * 10 + 5 if r.mz.size else 100
         if self.spec_vb.full_x != (lo, hi):
             self.spec_vb.set_full_x(lo, hi)
             self.spec_vb.reset_view()
@@ -1433,7 +1456,23 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         top = float(self.spec_y[m].max()) * 1.06 if m.any() else 1.0   # headroom for labels
         if self.mirror is not None:
             return -top * 1.08, top
+        if self._uv() and m.any():
+            low = float(self.spec_y[m].min())
+            return (min(0.0, low - 0.03 * abs(top)), top * 1.04)
         return 0.0, top
+
+    @staticmethod
+    def _uv_maxima(x, y, n=6):
+        """Indices of the most prominent absorbance maxima (λmax) of a UV spectrum."""
+        from scipy.signal import find_peaks
+        if y.size < 5:
+            return []
+        rng = float(np.nanmax(y) - np.nanmin(y)) or 1.0
+        pk, pr = find_peaks(y, prominence=0.03 * rng)
+        keep = np.asarray(x)[pk] >= 200          # below ~200 nm is the solvent / detector cut-off
+        pk, prom = pk[keep], pr["prominences"][keep]
+        order = np.argsort(prom)[::-1][:n]
+        return [int(pk[k]) for k in order]
 
     # ---- library mirror (head-to-tail) plot
     def _library_query(self):
@@ -1487,8 +1526,11 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         y = self.spec_y
         ymax = y[m].max()
         n_auto = int(self.settings.value("spec/nlabels", 14))
-        auto = [m[k] for k in px._pick_labels(mz[m], y[m], n_auto, (x1 - x0) * 0.03) if y[m[k]] >= 0.02 * ymax] \
-            if n_auto else []
+        if self._uv():
+            auto = [m[k] for k in self._uv_maxima(mz[m], y[m], min(n_auto, 6))] if n_auto else []
+        else:
+            auto = [m[k] for k in px._pick_labels(mz[m], y[m], n_auto, (x1 - x0) * 0.03)
+                    if y[m[k]] >= 0.02 * ymax] if n_auto else []
         ref = float(y.max()) if y.size else 1.0
         editing = self.btn_spec_labels.isChecked()
         for j, pos in px.label_set(mz, auto, self._spec_edit()):
@@ -1526,7 +1568,8 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         val = round(mz[j], self.run.metadata.get("mz_label_decimals", 1))
         self.eic_edit.setText(f"{val:g}")
         self._eic_entered()
-        self.status.showMessage(f"Showing EIC of m/z {val:g}", 4000)
+        self.status.showMessage(f"Showing the chromatogram at {val:g} nm" if self._uv() else
+                                f"Showing EIC of m/z {val:g}", 4000)
 
     # ------------------------------------------------------------ peaks
     def _redraw_peaks(self):
@@ -1825,6 +1868,65 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
             self._redraw_peaks()
             self.status.showMessage("Removed last peak", 3000)
 
+    def auto_integrate(self):
+        if self.run is None or self.trace_y is None:
+            return
+        if self.is2d():
+            self.status.showMessage("Auto-integration works on the 1D chromatogram – switch to the 1D view", 6000)
+            return
+        dlg = QtWidgets.QDialog(self)
+        dlg.setWindowTitle("Auto-integrate")
+        f = QtWidgets.QFormLayout(dlg)
+        snr = QtWidgets.QDoubleSpinBox()
+        snr.setRange(2, 1000)
+        snr.setValue(float(self.settings.value("auto/snr", 20)))
+        snr.setToolTip("Peaks must rise at least this many times the baseline noise")
+        rel = QtWidgets.QDoubleSpinBox()
+        rel.setRange(0, 50)
+        rel.setDecimals(2)
+        rel.setSuffix(" %")
+        rel.setValue(float(self.settings.value("auto/minrel", 0.5)))
+        rel.setToolTip("Ignore peaks smaller than this percentage of the largest peak")
+        scope = QtWidgets.QComboBox()
+        scope.addItems(["Whole chromatogram", "Zoomed region only"])
+        repl = QtWidgets.QCheckBox("Replace the peaks already integrated on this trace")
+        repl.setChecked(True)
+        noise = integ.estimate_noise(self.trace_y)
+        f.addRow("Minimum signal-to-noise", snr)
+        f.addRow("Minimum size", rel)
+        f.addRow("Search", scope)
+        f.addRow(repl)
+        info = QtWidgets.QLabel(f"Baseline noise ≈ {noise:.3g} {self._area_unit() if self._area_unit() != 'counts' else ''}"
+                                f"\nBaseline: {self.base_combo.currentText()} (Peaks tab)")
+        info.setStyleSheet("color:#555;")
+        f.addRow(info)
+        bb = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.Ok | QtWidgets.QDialogButtonBox.Cancel)
+        bb.accepted.connect(dlg.accept)
+        bb.rejected.connect(dlg.reject)
+        f.addRow(bb)
+        if dlg.exec() != QtWidgets.QDialog.Accepted:
+            return
+        self.settings.setValue("auto/snr", snr.value())
+        self.settings.setValue("auto/minrel", rel.value())
+        t, y = self.run.times, self.trace_y
+        wins = integ.find_peaks_auto(t, y, noise, snr.value(), rel.value() / 100, max_peaks=200)
+        if scope.currentIndex() == 1:
+            x0, x1 = self.chrom_vb.viewRange()[0]
+            wins = [(a, b) for a, b in wins if a >= x0 and b <= x1]
+        if repl.isChecked():
+            self.peaks = [p for p in self.peaks if p.trace_key != self.trace_key]
+        base = self.base_combo.currentData()
+        n = 0
+        for a, b in wins:
+            p = integ.integrate(t, y, a, b, self.trace_key, base, 0)
+            if p is not None and p.area > 0:
+                self.peaks.append(p)
+                n += 1
+        self.peaks.sort(key=lambda p: (p.trace_key != self.trace_key, p.rt_apex))
+        self._redraw_peaks()
+        self.status.showMessage(f"Integrated {n} peak{'s' if n != 1 else ''} – drag in Integrate mode to adjust "
+                                f"or add peaks, or delete any you don't want", 8000)
+
     def clear_peaks(self):
         if self.is2d():
             if self.blobs and QtWidgets.QMessageBox.question(self, APP_NAME, "Remove all integrated 2D peaks?") \
@@ -1932,14 +2034,16 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         tag = self.sel_tag
         if self.chk_bkg.isChecked() and self.bkg_idx is not None:
             tag += "_bkgsub"
-        fn = self._save_name("Export spectrum", f"{self.run.name}_MS_{tag}.csv", "CSV (*.csv)")
+        uv = self._uv()
+        fn = self._save_name("Export spectrum", f"{self.run.name}_{'UV' if uv else 'MS'}_{tag}.csv", "CSV (*.csv)")
         if not fn:
             return
         dec = self.run.metadata.get("mz_decimals", 2)
         mx = ab.max() if ab.size else 1
         with open(fn, "w", newline="") as f:
             w = csv.writer(f)
-            w.writerow(["m/z", "Abundance", "Relative abundance (%)"])
+            w.writerow(["Wavelength (nm)", "Absorbance (mAU)", "Relative absorbance (%)"] if uv else
+                       ["m/z", "Abundance", "Relative abundance (%)"])
             for m, a in zip(mz, ab):
                 w.writerow([f"{m:.{dec}f}", f"{a:.0f}" if float(a).is_integer() else f"{a:.2f}", f"{100 * a / mx:.3f}"])
         self._done(fn)
@@ -2056,6 +2160,11 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
     def copy_spectrum(self):
         mz, ab = self.cur_spec
         dec = self.run.metadata.get("mz_decimals", 2)
+        if self._uv():
+            QtWidgets.QApplication.clipboard().setText(
+                "Wavelength (nm)\tAbsorbance (mAU)\n" + "\n".join(f"{m:.{dec}f}\t{a:.3f}" for m, a in zip(mz, ab)))
+            self.status.showMessage("Spectrum copied (wavelength <tab> absorbance)", 3000)
+            return
         QtWidgets.QApplication.clipboard().setText("\n".join(f"{m:.{dec}f}\t{a:.0f}" for m, a in zip(mz, ab)))
         self.status.showMessage("Spectrum copied (m/z <tab> abundance)", 3000)
 
@@ -2121,7 +2230,7 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
         mname = f"{self.mirror[0].name} (match {self.mirror[0].match}, {self.mirror[0].library})" \
             if self.mirror is not None else None
         fn, opts, use_view = self._image_target("spec", f"{self.run.name} – {self.cur_spec_desc}",
-                                                f"{self.run.name}_MS_{tag}", mname)
+                                                f"{self.run.name}_{'UV' if self._uv() else 'MS'}_{tag}", mname)
         if not fn:
             return
         xlim = tuple(self.spec_vb.viewRange()[0]) if use_view else None
@@ -2131,7 +2240,7 @@ class MainWindow(SendMixin, QtWidgets.QMainWindow):
             if self._img_mirror and self.mirror is not None:
                 mirror = (mname, self.mirror[1], self.mirror[2])
             px.spectrum_figure(fn, mz, ab, xlim=xlim, decimals=self.run.metadata.get("mz_label_decimals", 1),
-                               mirror=mirror, label_edits=self._spec_edit(), **opts)
+                               mirror=mirror, label_edits=self._spec_edit(), uv=self._uv(), **opts)
         except Exception as e:
             QtWidgets.QMessageBox.critical(self, APP_NAME, f"Export failed:\n{e}")
             return

@@ -32,6 +32,8 @@ TECHNIQUES = [
      "spectrum_view", "IRWindow"),
     ("lcms", "LC-MS", "Thermo .raw, mzML / mzXML\n+ve / −ve mode, exact-mass XICs, spectra",
      "lcms_view", "LCMSWindow"),
+    ("hplc", "HPLC (UV · PDA · RI)", "Shimadzu .lcd / .lcb, Agilent .D / .dx\nAny wavelength, 2D map & 3D, "
+                                     "purity, quantitation", "hplc_view", "HPLCWindow"),
     ("csv", "CSV / text data", "Any x,y (or x,y,z) columns – you choose\nthe columns and the kind of data",
      "spectrum_view", "XYWindow"),
     ("compare", "Compare samples", "Up to 5 chromatograms or spectra side by side;\nclick a peak to find it in every sample",
@@ -43,8 +45,24 @@ def detect(path: str):
     """Guess the technique for a file or folder. Returns a key from TECHNIQUES or None."""
     p = path.rstrip("/\\")
     low = p.lower()
+    if low.endswith((".lcd", ".lcb")):
+        return "hplc"
     if low.endswith(".d") and os.path.isdir(p):
+        try:
+            import hplc
+            import gcms_reader as gr
+            if hplc.has_agilent_lc(p) and not any(s in ("masshunter", "chemstation") for s in gr.available_sources(p)):
+                return "hplc"
+        except Exception:
+            pass
         return "gc"
+    if low.endswith(".dx") and os.path.isfile(p):
+        try:
+            with open(p, "rb") as fh:
+                if fh.read(2) == b"PK":           # Agilent OpenLab .dx archive (JCAMP-DX is text)
+                    return "hplc"
+        except OSError:
+            pass
     if low.endswith((".cdf", ".nc")):
         return "gc"
     if low.endswith((".raw", ".mzml", ".mzxml")):
@@ -112,11 +130,11 @@ class StartWindow(QtWidgets.QWidget):
             if not avail:
                 b.setToolTip("Not installed in this version")
             b.clicked.connect(lambda _=False, kk=key: self.ctl.open_technique(kk))
-            grid.addWidget(b, k // 2, k % 2)
+            grid.addWidget(b, k // 3, k % 3)
         any_btn = self._card("Open any file…", "The app works out what kind of data it is", True, accent=True)
         any_btn.clicked.connect(self.open_any)
         n = len(TECHNIQUES)
-        grid.addWidget(any_btn, n // 2, n % 2)
+        grid.addWidget(any_btn, n // 3, n % 3)
         v.addLayout(grid, 1)
         tools = QtWidgets.QHBoxLayout()
         tools.setSpacing(10)
@@ -185,6 +203,7 @@ class StartWindow(QtWidgets.QWidget):
         dlg.setFileMode(QtWidgets.QFileDialog.ExistingFile)
         dlg.setNameFilters(["All data (*)", "GC (*.cdf *.ch *.ms)", "NMR (*.zip *.jdx *.txt)",
                             "FT-IR (*.0 *.1 *.2 *.jdx *.dx)", "LC-MS (*.raw *.mzML *.mzXML)",
+                            "HPLC (*.lcd *.lcb *.dx)",
                             "Text (*.csv *.txt *.tsv)"])
         folder_btn = QtWidgets.QPushButton("Choose a folder instead…")
         chosen = {}
@@ -290,7 +309,7 @@ class AppController(QtCore.QObject):
         self.start.hide()
         # ask for a file straight away – that's what everyone does next
         opener = {"gc": "open_dialog", "gcxgc": "open_cdf_dialog", "nmr": "open_dialog", "ir": "open_dialog",
-                  "lcms": "open_dialog", "csv": "open_dialog"}.get(key)
+                  "lcms": "open_dialog", "csv": "open_dialog", "hplc": "open_dialog"}.get(key)
         if opener and hasattr(w, opener):
             QtCore.QTimer.singleShot(150, getattr(w, opener))
         return w
@@ -476,6 +495,46 @@ def selftest(ctl, app):
     except Exception:
         ok = False
         print(f"selftest report/figure: FAILED\n{traceback.format_exc()}", flush=True)
+    # HPLC: decoder, synthetic PDA run in the HPLC window, analysis tools
+    try:
+        import numpy as np
+        import hplc
+        import hplc_tools as ht
+        import olefile  # noqa: F401
+        codes = bytes([0x05, 0x1f, 0x20, 0x10, 0x3f, 0xf0, 0x40, 0x01, 0x00])
+        vals = list(hplc._decode_block(codes, 0, len(codes)))
+        assert vals == [5, 4, 20, 4, 260], vals
+        t = np.arange(600) * 0.01
+        wl = np.arange(190, 401, 1.25)
+        A = (80 * np.exp(-0.5 * ((t[:, None] - 2.0) / 0.03) ** 2) * np.exp(-0.5 * ((wl[None, :] - 260) / 15) ** 2)
+             + 50 * np.exp(-0.5 * ((t[:, None] - 3.0) / 0.03) ** 2) * np.exp(-0.5 * ((wl[None, :] - 300) / 20) ** 2))
+        hd = hplc.HPLCData(path="selftest.lcd", name="Synthetic PDA", source="self-test",
+                           pda=hplc.PDA(times=t, wl=wl, A=A.astype(np.float32), default_wl=254.0),
+                           gradient=[(0.0, 10.0), (5.0, 90.0)], method=["Flow rate: 1 mL/min"])
+        import hplc_view
+        hw = hplc_view.HPLCWindow()
+        hw.hd, hw._hd_path = hd, os.path.abspath("selftest.lcd")
+        hw.open_path("selftest.lcd")
+        app.processEvents()
+        import integration as integ
+        for a, b in integ.find_peaks_auto(hw.run.times, hw.trace_y, integ.estimate_noise(hw.trace_y) or 0.01, 20, 0.01):
+            hw.peaks.append(integ.integrate(hw.run.times, hw.trace_y, a, b, hw.trace_key, "line", 0))
+        pu = ht.purity(hw.run, hw.peaks[0], hw.trace_y)
+        good = len(hw.peaks) == 2 and pu["index"] > 0.999 and abs(pu["lambda_max"][0] - 260) < 3 and hw.grid is not None
+        hw.export_map_image.__func__  # exists
+        cal = ht.Calibration("x", points=[ht.CalPoint("a", 1, 10), ht.CalPoint("b", 2, 20), ht.CalPoint("c", 4, 40)])
+        good = good and abs(cal.quantify(30)[0] - 3) < 1e-9
+        fn = os.path.join(tmp, "pda.png")
+        import plots_export as px2
+        px2.gcxgc_figure(fn, hw.grid.M, hw.grid.extent, xlabel="t", ylabel="nm", dpi=100)
+        good = good and os.path.getsize(fn) > 0
+        ok &= bool(good)
+        print(f"selftest hplc: {'ok' if good else 'FAILED'} ({len(hw.peaks)} peaks, purity {pu['index']:.4f}, "
+              f"λmax {pu['lambda_max']})", flush=True)
+        hw.close()
+    except Exception:
+        ok = False
+        print(f"selftest hplc: FAILED\n{traceback.format_exc()}", flush=True)
     # structure editor (Ketcher in Qt WebEngine)
     try:
         import structure_editor as se

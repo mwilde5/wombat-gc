@@ -107,18 +107,29 @@ def label_set(mz, auto_idx, edits):
 def chromatogram_figure(path, t, y, *, xlim=None, title="", ylabel="Abundance",
                         peaks=(), shade_peaks=True, label_peaks=True,
                         width_mm=160, height_mm=90, dpi=600, font=9, color="#000000",
-                        markers=(), peak_labels=None, arrange_labels_=True):
+                        markers=(), peak_labels=None, arrange_labels_=True, overlays=(), main_label=None,
+                        secondary=None):
     """markers: iterable of (rt, label) to draw as thin vertical lines (e.g. selected scan).
     peak_labels: optional [(apex_rt, apex_y, text, (x, y) or None, placed_by_hand)] - label text and
     position (None = just above the apex).  Default: retention-time labels.
-    arrange_labels_: re-arrange labels not placed by hand so they don't overlap at this figure size."""
+    arrange_labels_: re-arrange labels not placed by hand so they don't overlap at this figure size.
+    overlays: [(label, y, colour)] extra traces on the same time axis (main trace labelled main_label);
+    secondary: (label, t, y, colour) drawn against a right-hand axis (e.g. the gradient %B)."""
     fig = _fig(width_mm, height_mm)
     ax = fig.add_subplot(111)
     x0, x1 = xlim if xlim else (t[0], t[-1])
     m = (t >= x0) & (t <= x1)
-    ax.plot(t, y, lw=0.7, color=color)
+    ax.plot(t, y, lw=0.7, color=color, label=main_label)
     ymax = float(y[m].max()) if m.any() else float(y.max())
     ymin = min(0.0, float(y[m].min()) if m.any() else 0.0)
+    for lab, yo, col in overlays:
+        yo = np.asarray(yo, float)
+        ax.plot(t, yo, lw=0.7, color=col, label=lab)
+        if m.any():
+            ymax = max(ymax, float(yo[m].max()))
+            ymin = min(ymin, float(yo[m].min()))
+    if overlays:
+        ax.legend(fontsize=font - 1, frameon=False, loc="best")
     for p in peaks:
         if p.t_end < x0 or p.t_start > x1:
             continue
@@ -175,6 +186,22 @@ def chromatogram_figure(path, t, y, *, xlim=None, title="", ylabel="Abundance",
     if title:
         ax.set_title(title, fontsize=font, loc="left")
     _style(ax, font)
+    if secondary is not None:
+        slab, st, sy, scol = secondary
+        st, sy = np.asarray(st, float), np.asarray(sy, float)
+        end = float(t[-1])
+        if st[-1] > end:                     # stop at the end of the data
+            ye = float(np.interp(end, st, sy))
+            keep = st < end
+            st, sy = np.append(st[keep], end), np.append(sy[keep], ye)
+        ax2 = ax.twinx()
+        ax2.plot(st, sy, lw=0.8, ls="--", color=scol)
+        ax2.set_ylim(0, 105)
+        ax2.set_ylabel(slab, fontsize=font, color=scol)
+        ax2.tick_params(labelsize=font - 1, colors=scol, width=0.6, length=3)
+        for sp in ("top",):
+            ax2.spines[sp].set_visible(False)
+        ax.set_xlim(x0, x1)
     fig.savefig(path, dpi=dpi)
     plt.close(fig)
 
@@ -192,7 +219,7 @@ def _pick_labels(mz, inten, n, min_sep):
 
 def spectrum_figure(path, mz, inten, *, xlim=None, title="", relative=True, n_labels=10,
                     decimals=1, width_mm=160, height_mm=90, dpi=600, font=9, color="#000000",
-                    mirror=None, mirror_color="#C82828", label_edits=None):
+                    mirror=None, mirror_color="#C82828", label_edits=None, uv=False):
     """mirror: optional (label, mz, intensity) library spectrum drawn downwards (head-to-tail plot).
     label_edits: m/z labels the user added, removed or moved (see label_set)."""
     fig = _fig(width_mm, height_mm)
@@ -200,21 +227,36 @@ def spectrum_figure(path, mz, inten, *, xlim=None, title="", relative=True, n_la
     mz = np.asarray(mz, float)
     inten = np.asarray(inten, float)
     if xlim is None:
-        xlim = (np.floor(mz.min() / 10) * 10 - 5, np.ceil(mz.max() / 10) * 10 + 5) if mz.size else (0, 100)
+        if uv and mz.size:
+            xlim = (float(np.floor(mz.min())), float(np.ceil(mz.max())))
+        else:
+            xlim = (np.floor(mz.min() / 10) * 10 - 5, np.ceil(mz.max() / 10) * 10 + 5) if mz.size else (0, 100)
     m = (mz >= xlim[0]) & (mz <= xlim[1])
-    if relative and inten.size and inten[m].max() > 0:
-        y = inten / inten[m].max() * 100
-        ylabel = "Relative abundance (%)"
+    mref = (m & (mz >= 200)) if (uv and (m & (mz >= 200)).any()) else m   # UV: ignore the solvent cut-off
+    if relative and inten.size and inten[mref].max() > 0:
+        y = inten / inten[mref].max() * 100
+        ylabel = "Relative absorbance (%)" if uv else "Relative abundance (%)"
     else:
         y = inten
-        ylabel = "Abundance"
-    ax.vlines(mz[m], 0, y[m], lw=0.8, color=color)
-    ymax = float(y[m].max()) if m.any() else 1.0
+        ylabel = "Absorbance (mAU)" if uv else "Abundance"
+    if uv:
+        ax.plot(mz[m], y[m], lw=1.0, color=color)
+    else:
+        ax.vlines(mz[m], 0, y[m], lw=0.8, color=color)
+    ymax = float(y[mref].max() if (uv and relative) else y[m].max()) if m.any() else 1.0
     top = ymax * 1.12
     if m.any():
         idx = np.nonzero(m)[0]
-        auto = [idx[k] for k in _pick_labels(mz[idx], y[idx], n_labels, (xlim[1] - xlim[0]) * 0.025)] \
-            if n_labels else []
+        if uv:
+            from scipy.signal import find_peaks
+            yy = y[idx]
+            pk, pr = find_peaks(yy, prominence=0.03 * (float(yy.max() - yy.min()) or 1.0))
+            ok = mz[idx][pk] >= 200
+            pk, prom = pk[ok], pr["prominences"][ok]
+            auto = [idx[pk[k]] for k in np.argsort(prom)[::-1][:min(n_labels, 6)]] if n_labels else []
+        else:
+            auto = [idx[k] for k in _pick_labels(mz[idx], y[idx], n_labels, (xlim[1] - xlim[0]) * 0.025)] \
+                if n_labels else []
         ref = float(y.max()) if y.size else 1.0
         for j, pos in label_set(mz, auto, label_edits):
             if not m[j]:
@@ -229,7 +271,10 @@ def spectrum_figure(path, mz, inten, *, xlim=None, title="", relative=True, n_la
                             annotation_clip=False)
                 top = max(top, xy[1] + ymax * 0.10)
     ax.set_xlim(*xlim)
-    ax.set_ylim(0, top)
+    low = min(0.0, float(y[m].min()) * 1.1) if (uv and m.any()) else 0.0
+    ax.set_ylim(low, top)
+    if uv and low < 0:
+        ax.axhline(0, lw=0.5, color="#888888")
     if mirror is not None:
         mlabel, lmz, lab = mirror
         lmz, lab = np.asarray(lmz, float), np.asarray(lab, float)
@@ -248,7 +293,10 @@ def spectrum_figure(path, mz, inten, *, xlim=None, title="", relative=True, n_la
         ax.text(0.01, 0.98, "Sample", transform=ax.transAxes, ha="left", va="top", fontsize=font - 1)
         ax.text(0.01, 0.02, f"Library: {mlabel}", transform=ax.transAxes, ha="left", va="bottom",
                 fontsize=font - 1, color=mirror_color)
-    ax.set_xlabel("m/z", fontsize=font, style="italic")
+    if uv:
+        ax.set_xlabel("Wavelength (nm)", fontsize=font)
+    else:
+        ax.set_xlabel("m/z", fontsize=font, style="italic")
     ax.set_ylabel(ylabel, fontsize=font)
     if title:
         ax.set_title(title, fontsize=font, loc="left")
@@ -262,7 +310,7 @@ def spectrum_figure(path, mz, inten, *, xlim=None, title="", relative=True, n_la
 
 def gcxgc_figure(path, M, extent, *, xlim=None, ylim=None, cmap="turbo", scale="sqrt", levels=None,
                  interpolation="bicubic", blobs=(), colorbar=True, title="", width_mm=160, height_mm=100,
-                 dpi=600, font=9, **_):
+                 dpi=600, font=9, xlabel=None, ylabel=None, zlabel=None, hlines=(), **_):
     """
     GCxGC colour plot.  M: (modulations x points) matrix; extent: (x0, x1, y0, y1) in min / s;
     levels: (low, high) in *display* units (after the sqrt/log transform), as set on screen;
@@ -282,15 +330,20 @@ def gcxgc_figure(path, M, extent, *, xlim=None, ylim=None, cmap="turbo", scale="
                     color="white", ha="left", va="bottom")
     ax.set_xlim(*(xlim or extent[:2]))
     ax.set_ylim(*(ylim or extent[2:]))
-    ax.set_xlabel(r"$^{1}t_{R}$ (min)", fontsize=font)
-    ax.set_ylabel(r"$^{2}t_{R}$ (s)", fontsize=font)
+    ax.set_xlabel(xlabel or r"$^{1}t_{R}$ (min)", fontsize=font)
+    ax.set_ylabel(ylabel or r"$^{2}t_{R}$ (s)", fontsize=font)
+    for yv, lab in hlines:
+        ax.axhline(yv, lw=0.6, ls="--", color="white")
+        if lab:
+            ax.annotate(lab, (0, yv), xycoords=("axes fraction", "data"), xytext=(3, 2), textcoords="offset points",
+                        ha="left", va="bottom", fontsize=font - 2, color="white")
     ax.tick_params(labelsize=font, width=0.6, length=3)
     if title:
         ax.set_title(title, fontsize=font, loc="left")
     if colorbar:
         cb = fig.colorbar(im, ax=ax, pad=0.01, fraction=0.04)
         cb.ax.tick_params(labelsize=font - 1)
-        cb.set_label({"sqrt": "√abundance", "log": "log₁₀(1 + abundance)"}.get(scale, "Abundance"),
+        cb.set_label(zlabel or {"sqrt": "√abundance", "log": "log₁₀(1 + abundance)"}.get(scale, "Abundance"),
                      fontsize=font)
     fig.savefig(path, dpi=dpi)
     plt.close(fig)

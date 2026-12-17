@@ -95,7 +95,7 @@ class SpecPanel(QtWidgets.QWidget):
         y = np.column_stack([np.zeros(len(ab)), sign * np.asarray(ab, float)]).ravel()
         return x, y
 
-    def set_spectrum(self, spec, header_html, ref=None, decimals=0, n_labels=5, xrange=None, message=""):
+    def set_spectrum(self, spec, header_html, ref=None, decimals=0, n_labels=5, xrange=None, message="", uv=False):
         """spec = (mz, ab) normalised to 100, or None. ref = reference spectrum to mirror, or None."""
         for t in self.labels:
             self.vb.removeItem(t)
@@ -116,13 +116,26 @@ class SpecPanel(QtWidgets.QWidget):
         self.msg.hide()
         self.pw.show()
         mz, ab = spec
-        self.curve.setData(*self._sticks(mz, ab), connect="pairs")
-        if ref is not None:
-            self.mirror.setData(*self._sticks(ref[0], ref[1], -1.0), connect="pairs")
+        self.pw.setLabel("bottom", "Wavelength (nm)" if uv else "m/z")
+        if uv:
+            self.curve.setData(mz, ab, connect="all")
+            if ref is not None:
+                self.mirror.setData(ref[0], -np.asarray(ref[1], float), connect="all")
+            else:
+                self.mirror.setData([], [])
+            from scipy.signal import find_peaks
+            pk, pr = find_peaks(ab, prominence=3)
+            ok = mz[pk] >= 200
+            order = pk[ok][np.argsort(pr["prominences"][ok])[::-1]]
+            n_labels = min(n_labels, 3)
         else:
-            self.mirror.setData([], [])
-        # label the largest peaks
-        order = np.argsort(ab)[::-1]
+            self.curve.setData(*self._sticks(mz, ab), connect="pairs")
+            if ref is not None:
+                self.mirror.setData(*self._sticks(ref[0], ref[1], -1.0), connect="pairs")
+            else:
+                self.mirror.setData([], [])
+            # label the largest peaks
+            order = np.argsort(ab)[::-1]
         used = []
         span = (xrange[1] - xrange[0]) if xrange else (float(mz.max()) - float(mz.min()) or 1.0)
         for i in order:

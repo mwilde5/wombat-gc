@@ -9,8 +9,9 @@ A desktop app for analytical data, for teaching and research. The start screen a
 | **NMR** | Bruker experiment folders or `.zip`, TopSpin ASCII exports, JCAMP-DX |
 | **FT-IR** | Bruker OPUS (`.0`, `.1` …), JCAMP-DX, CSV |
 | **LC-MS** | Thermo `.raw`, mzML, mzXML |
+| **HPLC (UV · PDA · RI)** | Shimadzu LabSolutions `.lcd` / `.lcb` (PDA, UV/VWD, RID), Agilent ChemStation / OpenLab `.D` and `.dx` (DAD, MWD, VWD, RID) |
 | **CSV / text** | any columns of numbers: you choose the columns and the kind of data |
-| **Compare samples** | up to 5 chromatograms (GC, GCxGC or LC-MS) side by side, with their mass spectra |
+| **Compare samples** | up to 5 chromatograms (GC, GCxGC, LC-MS or HPLC) side by side, with their spectra |
 
 Every technique has publication-quality image export (PNG/TIFF at any dpi, SVG/PDF) and tables that export to Excel or paste straight into Word (see *Exporting tabulated data*). The **structure editor** draws structures and reaction schemes, the **figure maker** puts plots, structures, labels and arrows together on one page, and the **report builder** turns figures, tables and report text into a student or client report (PDF or Word). See *Figures and reports*.
 
@@ -155,6 +156,7 @@ Open a netCDF export with **Open .cdf…** (Ctrl+Shift+O) or by dragging it onto
   - zero
 - **Snap ends to valley:** moves each end of a new integration to the lowest point within *n* scans, so you don't have to click exactly on the valley. Set it to 0 to turn snapping off.
 - **Peaks are kept per trace.** You can integrate the same peak on the TIC and on several EICs. *Area %* is calculated within each trace. Selecting a row switches the chromatogram back to the trace that peak was integrated on.
+- **Auto-integrate…** finds and integrates every peak above a signal-to-noise and size threshold, in the whole chromatogram or the zoomed region. You can then adjust, add or delete peaks.
 - **Area units are counts × seconds** (trapezoidal integration above the baseline). Absolute numbers won't match the values ChemStation or MassHunter report, because they scale areas differently. Ratios between peaks, and calibration curves built from these areas, are unaffected.
 
 ### Files with both formats
@@ -203,6 +205,54 @@ Opens Thermo `.raw` files directly (no Thermo software needed), and mzML / mzXML
 
 Thermo files are read with the open-source [opentfraw](https://pypi.org/project/opentfraw/) library, which reads the file format independently of Thermo's own (non-redistributable) reader. Centroid m/z values and intensities have matched Thermo's own reader in our checks.
 
+## HPLC (UV, PDA / DAD, RI)
+
+Opens Shimadzu LabSolutions data (`.lcd`) and Agilent ChemStation / OpenLab data (`.D` folders and `.dx` files), with no vendor software needed.
+
+- **Batch files:** a Shimadzu batch file (`.lcb`) finds the data files acquired with it in the same folder. They can open side by side in the comparison window.
+- **Detectors:**
+  - photodiode-array (PDA / DAD): every wavelength at every time point
+  - single- or multiple-wavelength UV detectors (VWD, MWD)
+  - refractive index (RID)
+- **Data box:** choose the PDA 3D data or one detector channel.
+- **File info:** shows the sample details and a method summary (flow, gradient time programme, oven, injection volume, wavelengths).
+
+### Chromatograms, 2D map and 3D view
+
+| To do this | Do this |
+|---|---|
+| Chromatogram at a wavelength | Type it in the toolbar box (nm) and press Enter. *Bandwidth* averages over that range, e.g. 254 nm with a 4 nm bandwidth. Several wavelengths separated by commas (`220, 254, 280`) are overlaid; the first one is the one integrated. |
+| Max plot | *Chromatogram ▸ Max plot*: the highest absorbance at each time (210 nm and above). |
+| Gradient | Tick **%B** to draw the mobile-phase gradient from the method on a right-hand axis. It is kept in image exports. |
+| 2D map | Below the chromatogram: time across, wavelength up, colour = absorbance. Click it to show the UV spectrum at that time and the chromatogram at that wavelength. Drag across it to average the spectrum over a time range. *Colours*, *Scale* and the colour bar work as in the GCxGC view. |
+| 3D chromatogram | **3D view** beside the map (rotate, zoom, height, colours). *3D model…* saves it as GLB / FBX / STL. |
+| UV spectrum | Click the chromatogram in Spectrum mode. λmax values are labelled. Double-click the spectrum to plot the chromatogram at that wavelength. *Subtract bkg* removes a baseline spectrum chosen in Background mode. |
+
+### Analysis tabs
+
+- **Spectra & purity** (PDA / DAD):
+  - λmax for each integrated peak.
+  - **Peak purity:** the spectra at half height on the up- and down-slope are compared with the apex spectrum (1.000 = identical shape). Values below about 0.98 suggest a co-eluting compound.
+  - The absorbance ratio at two wavelengths.
+  - **UV standards:** *Save as standard* stores a peak's apex spectrum and retention time. Every peak is then matched against your standards, by spectrum shape and retention time. *UV standards…* exports and imports them to share with a class.
+  - *Show spectra* draws the up-slope, apex and down-slope spectra of one peak, or overlays the apex spectra of several peaks with their similarities.
+  - With a dual-wavelength UV detector this tab shows the **area ratio** of the two channels for each peak.
+- **Quantitation:**
+  - Open each standard, select its peak, and *Add selected peak as standard* with its concentration.
+  - The calibration line (area or height; optionally through the origin) shows R², LOD and LOQ.
+  - Then open the samples and *Quantify selected peak*. The dilution factor is applied.
+  - Results above the highest standard, below the LOQ, or from peaks above 1.5 AU (outside the linear Beer–Lambert range) are flagged.
+  - Calibrations are kept on the computer for each compound until you delete them. Export them to Excel, or save the curve as an image.
+- **Suitability:** for each peak on the trace shown:
+  - retention factor *k* (enter the dead time t₀)
+  - plate number *N*, width at half height
+  - USP tailing factor and asymmetry
+  - resolution *Rs* from the previous peak, selectivity α
+  - signal-to-noise (from a quiet region you choose, or estimated)
+  - Values outside the usual limits are shown in red.
+
+All of these tables can go into a report (*Report* menu) or be exported.
+
 ## CSV / text data
 
 Opens comma-, semicolon-, tab- or space-separated files, with or without header lines, including decimal commas. A dialog shows a preview and asks:
@@ -233,6 +283,8 @@ The data then open in the matching window: chromatograms and GCxGC in the GC win
 - **Compare with** picks the reference sample: each spectrum shows its match score (0–999) against it, and *Mirror* draws the reference upside-down underneath.
 - **Library search:** *Library hit* shows the best match on each spectrum; *Search all* lists the top five hits for every sample side by side; *Identify peaks* fills a *Library ID* column in the table (and says when samples disagree). It uses the same libraries as the GC-MS window.
 - **LC-MS samples** (.raw, mzML, mzXML) can be compared too, with a positive / negative mode switch and a ppm window for extracted-ion traces.
+- **HPLC samples** (Shimadzu `.lcd`, a whole `.lcb` batch, Agilent `.D` / `.dx`) are compared at the wavelength set in the toolbar (*HPLC λ* and bandwidth). Detector channels use the channel nearest that wavelength. Their UV spectra appear beside each chromatogram, with spectral similarity to the reference sample.
+- **Subtract blank:** choose one sample as the blank, e.g. a solvent blank. It is subtracted from every other sample before peaks are integrated.
 - **Export spectra** saves the spectra stacked as one figure (optionally mirrored) or as a table of m/z against intensity for each sample.
 
 ## Figures and reports
@@ -293,6 +345,7 @@ Every table (integrated peaks, GCxGC blobs, NMR multiplets and peaks, IR bands, 
 | `csv_import.py` | the CSV / text import dialog |
 | `lcms.py`, `lcms_view.py` | LC-MS readers (Thermo .raw, mzML, mzXML), exact-mass tools, the LC-MS window |
 | `compare_view.py` | the comparison window |
+| `hplc.py`, `hplc_view.py`, `hplc_tools.py` | HPLC readers (Shimadzu .lcd/.lcb, Agilent .D/.dx), the HPLC window, and purity / calibration / suitability calculations |
 | `export_dialogs.py` | the image-export dialog |
 | `drag_labels.py` | draggable plot labels and label auto-arrangement |
 | `figure_maker.py` | the figure maker |
@@ -315,4 +368,4 @@ MassHunter files are read with the open-source [rainbow-api](https://pypi.org/pr
 
 ### Licences of the libraries used
 
-numpy, scipy, nmrglue, PyOpenGL (BSD); matplotlib (PSF-style); pyqtgraph, openpyxl, python-docx (MIT); PySide6, rainbow-api (LGPL-3.0); opentfraw, Ketcher (Apache-2.0); React (MIT); brukeropusreader (GPL-3.0).
+numpy, scipy, nmrglue, PyOpenGL (BSD); matplotlib (PSF-style); pyqtgraph, openpyxl, python-docx (MIT); PySide6, rainbow-api (LGPL-3.0); opentfraw, Ketcher (Apache-2.0); React (MIT); olefile (BSD); brukeropusreader (GPL-3.0).

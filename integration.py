@@ -88,3 +88,102 @@ def recompute(peak: Peak, times: np.ndarray, y: np.ndarray) -> Peak:
     if p is not None:
         p.note = peak.note
     return p or peak
+
+
+# ---------------------------------------------------------------------------
+# automatic peak finding (shared by the chromatography and comparison windows)
+def estimate_noise(y, seg=60):
+    """Baseline noise: standard deviation about a straight line in short stretches of the trace,
+    taking the quiet ones (20th percentile). Robust to drift, solvent peaks and smooth,
+    oversampled detector signals."""
+    y = np.asarray(y, float)
+    n = y.size // seg
+    if n < 5:
+        return float(np.std(y)) or 1.0
+    Y = y[:n * seg].reshape(n, seg)
+    x = np.arange(seg) - (seg - 1) / 2
+    slope = (Y * x).sum(axis=1) / (x * x).sum()
+    resid = Y - Y.mean(axis=1, keepdims=True) - slope[:, None] * x
+    sd = np.sort(resid.std(axis=1))
+    sd = sd[sd > 0]
+    return float(sd[int(0.2 * sd.size)]) if sd.size else 1.0
+
+
+def find_peaks_auto(t, y, noise, min_snr=20.0, min_rel=0.005, max_peaks=80):
+    """Simple chromatographic peak finder -> list of (t_start, t_end) windows."""
+    from scipy.signal import find_peaks, savgol_filter
+    y = np.asarray(y, float)
+    ys = savgol_filter(y, 7, 2) if y.size > 15 else y
+    base = float(np.median(ys))
+    # reference height for "% of largest": ignore a big early solvent peak
+    i_max = int(np.argmax(ys))
+    top = float(ys[i_max] - base) or 1.0
+    if i_max < 0.3 * ys.size:
+        j0, j1 = i_max, i_max
+        while j0 > 0 and ys[j0 - 1] > base + 0.01 * top:
+            j0 -= 1
+        while j1 < ys.size - 1 and ys[j1 + 1] > base + 0.01 * top:
+            j1 += 1
+        rest = np.concatenate([ys[:j0], ys[j1 + 1:]])
+        if rest.size:
+            top = float(rest.max() - base) or top
+    idx, props = find_peaks(ys, prominence=max(min_snr * noise, min_rel * top), width=2)
+    if idx.size == 0:
+        return []
+    order = np.argsort(props["prominences"])[::-1][:max_peaks]
+    out = []
+    n = y.size
+    for k in sorted(idx[order]):
+        apex = ys[k]
+        lo = k
+        floor = np.median(ys) + 3 * noise
+        while lo > 0 and ys[lo - 1] <= ys[lo] and ys[lo] > floor + 0.002 * apex:
+            lo -= 1
+        hi = k
+        while hi < n - 1 and ys[hi + 1] <= ys[hi] and ys[hi] > floor + 0.002 * apex:
+            hi += 1
+        if hi - lo >= 3:
+            out.append((float(t[lo]), float(t[hi])))
+    return out
+
+
+# ---------------------------------------------------------------------------
+# peak shape and system-suitability figures
+def _cross(t, y, k, level, step):
+    """Time where y (baseline-corrected) crosses `level` walking from apex k in direction step."""
+    i = k
+    n = y.size
+    while 0 <= i + step < n and y[i + step] > level:
+        i += step
+    j = i + step
+    if not (0 <= j < n):
+        return float(t[i])
+    y1, y2 = y[i], y[j]
+    f = 0.0 if y1 == y2 else (y1 - level) / (y1 - y2)
+    return float(t[i] + f * (t[j] - t[i]))
+
+
+def peak_shape(times, y, p: Peak):
+    """Width at half height, plate number, USP tailing (5 %) and asymmetry (10 %) of a peak.
+    Times in minutes; widths returned in minutes."""
+    t = np.asarray(times, float)[p.i0:p.i1 + 1]
+    yy = np.asarray(y, float)[p.i0:p.i1 + 1] - p.baseline_at(t)
+    if yy.size < 3:
+        return {}
+    k = int(np.argmax(yy))
+    h = float(yy[k])
+    if h <= 0:
+        return {}
+    tr = float(t[k])
+    out = {"tR": tr, "height": h}
+    for frac, name in ((0.5, "half"), (0.1, "ten"), (0.05, "five")):
+        a = _cross(t, yy, k, frac * h, -1)
+        b = _cross(t, yy, k, frac * h, +1)
+        out[f"w_{name}"] = b - a
+        out[f"front_{name}"] = tr - a
+        out[f"back_{name}"] = b - tr
+    wh = out["w_half"]
+    out["N"] = 5.54 * (tr / wh) ** 2 if wh > 0 else float("nan")
+    out["tailing"] = out["w_five"] / (2 * out["front_five"]) if out["front_five"] > 0 else float("nan")
+    out["asymmetry"] = out["back_ten"] / out["front_ten"] if out["front_ten"] > 0 else float("nan")
+    return out
