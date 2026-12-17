@@ -530,7 +530,7 @@ def selftest(ctl, app):
         good = good and os.path.getsize(fn) > 0
         ok &= bool(good)
         print(f"selftest hplc: {'ok' if good else 'FAILED'} ({len(hw.peaks)} peaks, purity {pu['index']:.4f}, "
-              f"λmax {pu['lambda_max']})", flush=True)
+              f"lambda max {pu['lambda_max']})", flush=True)
         hw.close()
     except Exception:
         ok = False
